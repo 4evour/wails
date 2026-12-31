@@ -144,13 +144,16 @@ func (w *hostedWindow) beginFrame() (HostFrame, error) {
 // frames, so this never enters Ebitengine's pacing, and each native frame takes one
 // input snapshot for its own window: a global fixed-step clock would let the first
 // window consume every tick.
-func (w *hostedWindow) update(graphics graphicsdriver.Graphics, s HostFrame) error {
-	_, err := w.context.updateFrameImpl(graphics, 1, s.Width, s.Height, s.PixelWidth, s.PixelHeight, s.Scale, w.backend.UserInterface, true)
-	return err
+//
+// present is false for a frame that is the same as the last one presented, which unpainted
+// allows to be left out.
+func (w *hostedWindow) update(graphics graphicsdriver.Graphics, s HostFrame, unpainted unpaintedFrame) (present bool, err error) {
+	w.context.unpainted = unpainted
+	return w.context.updateFrameImpl(graphics, 1, s.Width, s.Height, s.PixelWidth, s.PixelHeight, s.Scale, w.backend.UserInterface, true)
 }
 
 // submit flushes the frame. A capture reads the finished frame before it is presented.
-func submitHostedFrame(graphics graphicsdriver.Graphics, capture *image.RGBA) error {
+func submitHostedFrame(graphics graphicsdriver.Graphics, capture *image.RGBA, present bool) error {
 	if capture != nil {
 		if err := atlas.FlushCommands(graphics, false); err != nil {
 			return err
@@ -162,7 +165,16 @@ func submitHostedFrame(graphics graphicsdriver.Graphics, capture *image.RGBA) er
 			return err
 		}
 	}
-	return atlas.FlushCommands(graphics, true)
+	return atlas.FlushCommands(graphics, present)
+}
+
+// unpaintedFor is what a frame with nothing to paint does, on a system whose windows keep
+// the last picture presented to them.
+func unpaintedFor(s HostFrame, capture *image.RGBA) unpaintedFrame {
+	if s.Redraw || capture != nil {
+		return unpaintedPresents
+	}
+	return unpaintedSkips
 }
 
 // captureImage sizes a capture of the window's next frame. It keeps any input
@@ -176,10 +188,11 @@ func (w *hostedWindow) captureImage() (*image.RGBA, error) {
 	return image.NewRGBA(image.Rect(0, 0, s.PixelWidth, s.PixelHeight)), nil
 }
 
-// close ends the window and reports whether it was the last one. The last window
-// terminates the process-wide command queue, which cannot start again; otherwise
-// queued work is flushed and another window becomes active.
-func (w *hostedWindow) close(graphics graphicsdriver.Graphics) (last bool) {
+// close ends the window and reports whether the renderer ended with it. Only an error
+// does that, once no window is left: the process-wide command queue cannot start again
+// after one. Otherwise the device and what the windows share stay, for the remaining
+// windows or for the next one to open.
+func (w *hostedWindow) close(graphics graphicsdriver.Graphics) (ended bool) {
 	w.backend.clearHostedTextInputSelectionOnMainThread()
 	w.closed = true
 	if w.context.offscreen != nil {
@@ -188,18 +201,18 @@ func (w *hostedWindow) close(graphics graphicsdriver.Graphics) (last bool) {
 	if w.context.screen != nil {
 		w.context.screen.Deallocate()
 	}
+	atlas.FlushDeferred() // or its images would wait for the next frame of another window
 	delete(hostedWindows, w)
-	if len(hostedWindows) == 0 {
-		w.closeErr = graphicscommand.Terminate(graphics)
-		w.backend.setRunningBackend(nil)
-		return true
-	}
 	w.closeErr = atlas.FlushCommands(graphics, false)
 	for remaining := range hostedWindows {
 		remaining.activate()
-		break
+		return false
 	}
-	return false
+	if err := graphicscommand.Terminate(graphics); err != nil {
+		w.closeErr = err
+	}
+	w.backend.setRunningBackend(nil)
+	return w.closeErr != nil
 }
 
 func (b *hostBackend) run(Game, *RunOptions) error {

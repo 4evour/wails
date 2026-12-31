@@ -66,6 +66,8 @@ type goTextGlyph struct {
 
 type goTextOutputCacheValue struct {
 	outputs []shaping.Output
+	// width is the sum of the advances of outputs.
+	width fixed.Int26_6
 
 	// advances is lazily built by ensureAdvances from outputs. The text
 	// used to derive advances is implied by the cache key, so it is passed
@@ -77,6 +79,16 @@ type goTextOutputCacheValue struct {
 	// (text, face) inputs implied by the cache key.
 	glyphs     []goTextGlyph
 	glyphsOnce sync.Once
+}
+
+// advanceAt returns the advance from the start of text to index. An index at or
+// past the end of text is the width of the whole line, which needs no per-byte
+// cluster table.
+func (v *goTextOutputCacheValue) advanceAt(text string, index int) fixed.Int26_6 {
+	if index < len(text) {
+		return v.ensureAdvances(text)[max(0, index)]
+	}
+	return v.width
 }
 
 // ensureAdvances returns the leading-edge X for each byte position in
@@ -276,12 +288,13 @@ type glyphRenderData struct {
 	bitmapYPpem uint16
 
 	// Populated by realize. Accessed via segments / bitmap / svg /
-	// colrV0Layers so callers don't have to remember to drive the lazy
+	// colrV0Layers / colrV1 so callers don't have to remember to drive the lazy
 	// initialization.
 	realizedSegments     []opentype.Segment
 	realizedBitmap       image.Image
 	realizedSVG          *svgGlyphData
 	realizedCOLRV0Layers []colrV0Layer
+	realizedCOLRV1       *colrV1
 
 	// realizedBitmapColored is true when realizedBitmap comes from a
 	// color strike (PNG, JPEG, or TIFF) rather than a monochrome mask.
@@ -311,7 +324,7 @@ func (r *glyphRenderData) colored() bool {
 	if r.realizedBitmap != nil {
 		return r.realizedBitmapColored
 	}
-	return r.realizedSVG != nil || len(r.realizedCOLRV0Layers) > 0
+	return r.realizedSVG != nil || len(r.realizedCOLRV0Layers) > 0 || r.realizedCOLRV1 != nil
 }
 
 // svg returns the OpenType SVG glyph description, realizing it on first
@@ -326,6 +339,13 @@ func (r *glyphRenderData) svg() *svgGlyphData {
 func (r *glyphRenderData) colrV0Layers() []colrV0Layer {
 	r.realizeOnce.Do(r.realize)
 	return r.realizedCOLRV0Layers
+}
+
+// colrV1 returns the COLRv1 paint graph, realizing it on first call. It
+// returns nil when the glyph has no COLRv1 data.
+func (r *glyphRenderData) colrV1() *colrV1 {
+	r.realizeOnce.Do(r.realize)
+	return r.realizedCOLRV1
 }
 
 // realize delegates to [GoTextFaceSource.realizeRenderData], where
@@ -381,11 +401,8 @@ type GoTextFaceSource struct {
 
 	// lastVariationsString and lastXPpem/lastYPpem mirror the state
 	// last pushed to g.f via SetVariations and SetPpem, so callers
-	// can skip the Set call when it would be a no-op. Typesetting's
-	// Set methods unconditionally reset the per-Face extents cache
-	// on every call (an O(nGlyphs) reset each), so without this
-	// elision a long shape + draw cycle would discard the cache
-	// once per realized glyph. Guarded by shapeMu.
+	// can skip re-normalizing axes or switching glyph measurement
+	// caches when the state is unchanged. Guarded by shapeMu.
 	lastVariationsString string
 	lastXPpem            uint16
 	lastYPpem            uint16
@@ -427,8 +444,8 @@ func newGoTextFaceSourceWithAxes(face *font.Face, axes []VariationAxis) *GoTextF
 	s.addr = s
 	s.metadata = metadataFromFace(face)
 	s.variationAxes = axes
-	s.outputCache = newCache[goTextOutputCacheKey, *goTextOutputCacheValue](512)
-	s.chunkPlanCache = newCache[chunkPlanKey, []chunk.Chunk](512)
+	s.outputCache = newTextCache[goTextOutputCacheKey, *goTextOutputCacheValue](512)
+	s.chunkPlanCache = newTextCache[chunkPlanKey, []chunk.Chunk](512)
 	// 4 is an arbitrary number, which should not cause troubles.
 	s.shaper.SetFontCacheSize(4)
 	s.initUnscaledMetrics()
@@ -657,17 +674,9 @@ func (g *GoTextFaceSource) advanceAt(text string, face *GoTextFace, indexInBytes
 
 	chunks := g.chunks(text, face)
 	if len(chunks) == 1 {
-		// Single-chunk path: index into the chunk's advance slice
-		// directly. The chunk may end before len(text) when a line
-		// break trimmed the first line shorter than the input.
 		ch := chunks[0]
 		chunkText := text[ch.Start:ch.End]
-		a := g.outputCacheValue(chunkText, face).ensureAdvances(chunkText)
-		local := indexInBytes - ch.Start
-		if local >= len(a) {
-			return a[len(a)-1]
-		}
-		return a[local]
+		return g.outputCacheValue(chunkText, face).advanceAt(chunkText, indexInBytes-ch.Start)
 	}
 
 	// Stack arrays rather than reusable struct fields: this path
@@ -688,15 +697,11 @@ func (g *GoTextFaceSource) advanceAt(text string, face *GoTextFace, indexInBytes
 	for _, li := range order {
 		ch := chunks[li]
 		chunkText := text[ch.Start:ch.End]
-		chunkAdv := g.outputCacheValue(chunkText, face).ensureAdvances(chunkText)
+		v := g.outputCacheValue(chunkText, face)
 		if li == targetLogical {
-			local := max(indexInBytes-ch.Start, 0)
-			if local >= len(chunkAdv) {
-				local = len(chunkAdv) - 1
-			}
-			return x + chunkAdv[local]
+			return x + v.advanceAt(chunkText, indexInBytes-ch.Start)
 		}
-		x += chunkAdv[len(chunkAdv)-1]
+		x += v.advanceAt(chunkText, len(chunkText))
 	}
 	// indexInBytes is past every chunk: return the total visual width.
 	return x
@@ -750,9 +755,13 @@ func (g *GoTextFaceSource) outputCacheValue(text string, face *GoTextFace) *goTe
 	return g.outputCache.getOrCreate(key, func() (*goTextOutputCacheValue, bool) {
 		g.shapeMu.Lock()
 		defer g.shapeMu.Unlock()
-		return &goTextOutputCacheValue{
+		v := &goTextOutputCacheValue{
 			outputs: g.buildOutputs(text, face),
-		}, true
+		}
+		for i := range v.outputs {
+			v.width += v.outputs[i].Advance
+		}
+		return v, true
 	})
 }
 
@@ -940,25 +949,31 @@ func appendChunksVisualOrder(dstOrder []int, levelsBuf []bidi.Level, chunks []ch
 func (g *GoTextFaceSource) buildGlyphs(outputs []shaping.Output, text string, face *GoTextFace) []goTextGlyph {
 	bm := g.applyFaceState(face)
 
-	var indices []int
+	var short [64]int
+	indices := short[:0]
 	for i := range text {
 		indices = append(indices, i)
 	}
 	indices = append(indices, len(text))
 
 	variations := face.variationsString
+	var variationsSnapshot []font.Variation
 
-	// Snapshot the variations slice once; every glyphRenderData built
-	// in this call shares the same underlying copy. The user-facing
-	// face.variations may be replaced by a later SetVariation, so each
-	// buildGlyphs call needs its own copy, but all glyphs within one
-	// call can safely point at the same snapshot.
-	variationsSnapshot := slices.Clone(face.variations)
-
-	var gs []goTextGlyph
-	for _, out := range outputs {
+	// The output and the glyph list belong to the same cache entry. Refer
+	// to its immutable shaping results instead of copying every glyph.
+	count := 0
+	for i := range outputs {
+		count += len(outputs[i].Glyphs)
+	}
+	if count == 0 {
+		return nil
+	}
+	gs := make([]goTextGlyph, 0, count)
+	for i := range outputs {
+		out := &outputs[i]
 		sideways := out.Direction.IsSideways()
-		for _, gl := range out.Glyphs {
+		for j := range out.Glyphs {
+			gl := &out.Glyphs[j]
 			if g.renderDataCache == nil {
 				g.renderDataCache = newCache[glyphRenderDataCacheKey, *glyphRenderData](512)
 			}
@@ -969,11 +984,16 @@ func (g *GoTextFaceSource) buildGlyphs(outputs []shaping.Output, text string, fa
 				size:       out.Size,
 			}
 			render := g.renderDataCache.getOrCreate(renderKey, func() (*glyphRenderData, bool) {
-				return g.buildRenderData(gl, out.Size, sideways, variationsSnapshot, variations, bm)
+				// Lazy realization needs the original axes even if the face
+				// changes. Share one copy across all misses for this line.
+				if variationsSnapshot == nil {
+					variationsSnapshot = slices.Clone(face.variations)
+				}
+				return g.buildRenderData(*gl, out.Size, sideways, variationsSnapshot, variations, bm)
 			})
 
 			gs = append(gs, goTextGlyph{
-				shapingGlyph: &gl,
+				shapingGlyph: gl,
 				startIndex:   indices[gl.TextIndex()],
 				endIndex:     indices[gl.TextIndex()+gl.RunesCount()],
 				render:       render,
@@ -1092,9 +1112,9 @@ func (g *GoTextFaceSource) svgGlyphData(svg font.GlyphSVG, gid font.GID) *svgGly
 // glyphExtents returns the extents of gid. A COLRv0 color glyph
 // resolves to the union of its layers' extents: the layers, not the
 // base glyph's own outline, are what is rendered, and they may extend
-// beyond it. A COLRv1 color glyph resolves to its clip box, if any:
-// such glyphs typically have an empty base outline, and the clip box
-// also bounds the SVG fallback used to render them.
+// beyond it. A COLRv1 color glyph resolves to its clip box, or else to
+// what its paint graph draws: such glyphs typically have an empty base
+// outline. The clip box also bounds the SVG fallback, but not the outline.
 //
 // The caller must hold g.shapeMu.
 func (g *GoTextFaceSource) glyphExtents(gid font.GID) (font.GlyphExtents, bool) {
@@ -1104,8 +1124,12 @@ func (g *GoTextFaceSource) glyphExtents(gid font.GID) (font.GlyphExtents, bool) 
 				if ext, ok := g.colrV0LayersExtents(layers); ok {
 					return ext, true
 				}
-			} else if ext, ok := colrClipBoxExtents(g.f.COLR.ClipList, gid); ok {
+			} else if ext, ok := g.colrV1Extents(gid, c.Paint); ok {
 				return ext, true
+			} else if svg, ok := g.f.GlyphDataSVG(gid); ok && g.svgGlyphData(svg, gid) != nil {
+				if ext, ok := colrClipBoxExtents(g.f.COLR.ClipList, gid); ok {
+					return ext, true
+				}
 			}
 		}
 	}
@@ -1261,16 +1285,17 @@ func (g *GoTextFaceSource) realizeRenderData(rd *glyphRenderData) {
 			hasRawBitmap = true
 		}
 	case font.GlyphColor:
-		// Only COLRv0 layer lists are supported. A COLRv1 paint graph
-		// (gradients, transforms, compositions) falls back to the SVG
-		// table, if any, and then to the base glyph's outline. A
-		// sideways color glyph would need a rotated rasterization,
-		// which is not supported either.
+		// A broken paint graph falls back to the SVG table, if any, and
+		// then to the base glyph's outline. A sideways color glyph would
+		// need a rotated rasterization, which is not supported.
 		if layers, ok := d.Paint.(tables.PaintColrLayersResolved); ok && !rd.sideways {
 			scale := float32(g.scale(fixed26_6ToFloat64(rd.size)))
 			rd.realizedCOLRV0Layers = g.appendCOLRV0Layers(nil, layers, scale)
 		}
-		if len(rd.realizedCOLRV0Layers) == 0 && !rd.sideways {
+		if !rd.sideways {
+			rd.realizedCOLRV1 = g.colrV1Tree(rd.gid, d.Paint)
+		}
+		if len(rd.realizedCOLRV0Layers) == 0 && rd.realizedCOLRV1 == nil && !rd.sideways {
 			if svg, ok := g.f.GlyphDataSVG(rd.gid); ok {
 				rd.realizedSVG = g.svgGlyphData(svg, rd.gid)
 			}

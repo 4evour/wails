@@ -879,6 +879,7 @@ func unregisterMenuItemAccelerator(itemId uint) {
 
 func windowNewWebview(parentId uint, gpuPolicy WebviewGpuPolicy) pointer {
 	requireWebKit()
+	warnIfWebKitSandboxBlocked(globalApplication)
 	manager := webkit_user_content_manager_new()
 	shim := webkit_user_script_new(linuxBlobBodyFetchShimJS, 0, 0, 0, 0)
 	webkit_user_content_manager_add_script(manager, shim)
@@ -947,10 +948,11 @@ func (w *linuxWebviewWindow) present() {
 }
 
 func (w *linuxWebviewWindow) setTitle(title string) {
-	// Frameless native windows still need a title for task switchers and accessibility.
-	if !w.parent.options.Frameless || w.parent.options.NativeContent != nil {
-		gtk_window_set_title(uintptr(w.window), title)
-	}
+	// Set unconditionally, frameless included: gtk_window_set_title writes the
+	// WM_NAME/_NET_WM_NAME hints that taskbars and window switchers label the
+	// window with, it does not draw a titlebar. Decorations are governed
+	// separately, by gtk_window_set_decorated.
+	gtk_window_set_title(uintptr(w.window), title)
 }
 
 func (w *linuxWebviewWindow) setSize(width, height int) {

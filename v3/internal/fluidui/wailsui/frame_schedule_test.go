@@ -253,3 +253,102 @@ func TestRefreshPeriod(t *testing.T) {
 		}
 	}
 }
+
+func TestPostedWorkRunsBeforeDisplayTick(t *testing.T) {
+	delay, frames, batches := time.Duration(0), 0, 0
+	p, _ := displaySchedule(&delay, &frames)
+	defer p.close()
+	p.flushPosted = func() bool { batches++; return true }
+	p.begin()
+	p.afterFrame(false)
+	p.woken()
+	p.woken()
+	if batches != 2 || frames != 0 {
+		t.Fatalf("got %d batches, %d frames before refresh", batches, frames)
+	}
+	p.tick()
+	if frames != 1 {
+		t.Fatalf("got %d frames at refresh", frames)
+	}
+}
+
+func TestPostedWorkMayCloseWindow(t *testing.T) {
+	frames, batches := 0, 0
+	p := frameSchedule{request: func() { frames++ }}
+	p.flushPosted = func() bool {
+		batches++
+		p.close()
+		return true
+	}
+	p.woken()
+	p.woken()
+	if batches != 1 || frames != 0 {
+		t.Fatalf("ran work on a closed window, batches=%d frames=%d", batches, frames)
+	}
+}
+
+func TestPostedWorkCannotDrainUnboundedChainBetweenFrames(t *testing.T) {
+	delay, frames, batches := time.Duration(0), 0, 0
+	p, _ := displaySchedule(&delay, &frames)
+	defer p.close()
+	p.flushPosted = func() bool { batches++; return true }
+	p.begin()
+	p.afterFrame(false)
+	for range 100 {
+		p.woken()
+	}
+	if batches == 0 || batches == 100 || frames != 0 {
+		t.Fatalf("batches=%d frames=%d", batches, frames)
+	}
+	before := batches
+	p.begin()
+	p.afterFrame(false)
+	p.woken()
+	if batches != before+1 {
+		t.Fatal("the next frame did not restore dispatch")
+	}
+}
+
+// A window that is hidden or minimised has no next frame, and its posted work cannot wait
+// for one.
+func TestPostedWorkGoesOnWithoutFrames(t *testing.T) {
+	batches, more := 0, true
+	p := frameSchedule{}
+	p.request = p.suspend // which is all that such a window does
+	defer p.close()
+	p.flushPosted = func() bool {
+		if more {
+			batches++
+		}
+		return more
+	}
+	for range 100 {
+		p.woken()
+	}
+	spent := batches
+	if spent == 0 || spent == 100 {
+		t.Fatalf("%d of 100 wakes ran a batch at once", spent)
+	}
+	if p.timer == nil {
+		t.Fatal("nothing comes back for the work that is left")
+	}
+	p.flushed = time.Now().Add(-hiddenPosts)
+	p.woken()
+	p.woken()
+	if batches != spent+1 {
+		t.Fatalf("%d batches ran after the wait, want 1", batches-spent)
+	}
+	more = false
+	p.flushed = time.Now().Add(-hiddenPosts)
+	p.woken()
+	if p.timer != nil {
+		t.Fatal("a window with nothing to do goes on waking")
+	}
+	p.next = func() time.Duration { return -1 }
+	p.request = func() { p.begin(); p.afterFrame(false) } // it can be seen again
+	p.flushed = time.Now()
+	p.woken()
+	if p.timer != nil {
+		t.Fatal("a window that has drawn waits for its posted work")
+	}
+}

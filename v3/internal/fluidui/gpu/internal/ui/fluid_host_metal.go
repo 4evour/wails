@@ -52,10 +52,11 @@ func (g *HostedMetalGame) Frame() error {
 	if hostTransparent(b.host) {
 		hostedMetal.SetScreenTransparent()
 	}
-	if err := g.update(hostedMetal, state); err != nil {
+	present, err := g.update(hostedMetal, state, unpaintedFor(state, g.capture))
+	if err != nil {
 		return err
 	}
-	return submitHostedFrame(hostedMetal, g.capture)
+	return submitHostedFrame(hostedMetal, g.capture, present)
 }
 
 // Capture draws a fresh final frame and reads its back buffer before Present.
@@ -83,9 +84,9 @@ func (g *HostedMetalGame) Close() error {
 	}
 	g.activate()
 	graphics := hostedMetal
-	last := g.close(graphics)
+	ended := g.close(graphics)
 	graphics.ReleaseWindow(g.backend.host.NativeWindow())
-	if last {
+	if ended {
 		hostedMetal = nil
 	}
 	return g.closeErr

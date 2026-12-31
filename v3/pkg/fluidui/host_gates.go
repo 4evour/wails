@@ -5,11 +5,71 @@ import (
 	"time"
 
 	"github.com/wailsapp/wails/v3/internal/fluidui/uihost"
+	"github.com/wailsapp/wails/v3/pkg/fluidui/flow"
 )
 
 // The functions in this file take a uihost.Key, which can only be named inside
 // this module. They are how the window host, the renderers and the tools reach
 // the toolkit's internals; they are not part of its API.
+
+// HostAccessibilityTree lets the native host supply cleared storage for a
+// snapshot. The host may reuse it once the bridge has copied the nodes.
+func (ui *UI) HostAccessibilityTree(_ uihost.Key, storage []AccessibilityNode) []AccessibilityNode {
+	return ui.accessibilityTree(storage[:0])
+}
+
+// HostScrolled reports movement since the start of this UI update.
+func (ui *UI) HostScrolled(_ uihost.Key) bool { return ui.scrollChanged }
+
+// HostWheel routes one wheel message. Only an existing smooth gesture that
+// merely changed its destination can keep the current layout. A new target,
+// a control, direct movement and edge pulls all take the ordinary input path.
+func (ui *UI) HostWheel(_ uihost.Key, in ScrollInput) (targetOnly bool) {
+	g := ui.scrollGesture
+	if g == nil || !g.unphased || g.blocked || g.control != nil || g.target == nil ||
+		in.Phase != ScrollDelta || in.Precise || in.Momentum || ui.tooltip.owner != "" {
+		ui.HandleScroll(in)
+		return false
+	}
+	w := g.target
+	before, pull := scrollVisualOffset(w), scrollPull(w)
+	return ui.HandleScroll(in) && ui.scrollGesture == g && !g.blocked && g.target == w &&
+		!ui.instantScroll(w) && before == scrollVisualOffset(w) && pull == scrollPull(w)
+}
+
+// HostPinchStart begins a pinch of two fingers on a touchscreen, with the middle between
+// them at a point, and reports whether something there zooms. What the first finger was
+// doing is cancelled.
+func (ui *UI) HostPinchStart(_ uihost.Key, x, y float64) bool {
+	if !finite(x) || !finite(y) {
+		return false
+	}
+	w := ui.pinchTarget(x, y)
+	if w == nil {
+		return false
+	}
+	ui.CancelPointer()
+	if ui.pinchTarget(x, y) != w { // what was told of it can have opened something over w
+		return false
+	}
+	ui.pinched = w
+	return true
+}
+
+// HostPinchMove moves the middle between the fingers of a pinch, and multiplies the size
+// by factor. The gesture stays with what it began on, until CancelPointer or until that
+// no longer zooms.
+func (ui *UI) HostPinchMove(_ uihost.Key, fromX, fromY, toX, toY, factor float64) {
+	w := ui.pinched
+	if w == nil || !finite(fromX) || !finite(fromY) || !finite(toX) || !finite(toY) || !finite(factor) || factor <= 0 {
+		return
+	}
+	if ui.byID[w.ID] != w || !ui.available(w) || !pinches(w) {
+		ui.pinched = nil
+		return
+	}
+	ui.pinch(w, flow.XYPosition{X: fromX, Y: fromY}, flow.XYPosition{X: toX, Y: toY}, factor)
+}
 
 // ActionsBusy reports whether an action is queued or running, so that a tool can wait
 // for what a view's load action sets before it draws the result.
@@ -61,6 +121,10 @@ func (ui *UI) SetHostKeys(_ uihost.Key, keys func(Key, Modifiers) bool) { ui.hos
 func WhenReady(_ uihost.Key, e Element, ready func(*UI) error) Element {
 	return mounted(e, nil, nil, ready)
 }
+
+// FlushPosted runs one batch between frames on the native UI thread.
+// Leave the host's update hooks for the next normal Flush.
+func (ui *UI) FlushPosted(_ uihost.Key) bool { return ui.flushPosted() }
 
 // AddFlush has Flush run f as well: a host with work of its own to do on the UI
 // thread, inside a UI something else is driving. f reports whether it did anything.

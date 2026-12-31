@@ -117,13 +117,48 @@ func (ui *UI) available(w *Widget) bool {
 // Keyboard focus can reveal an offscreen carousel slide. Other visibility,
 // disabled, inert, collapsed and modal restrictions still apply.
 func (ui *UI) focusAvailable(w *Widget) bool {
-	if ui.inert(w) || !ui.visible(w) || !ui.enabled(w) || !ui.resizableAvailable(w) {
+	if !ui.focusEligible(w) {
 		return false
 	}
 	if modal := ui.topModal(); modal != nil {
 		return ui.descendant(w, modal.ID) || ui.inGuide(w)
 	}
 	return true
+}
+
+// focusEligible checks the common, unprojected ancestry in one walk.
+// Projection can call application code through PresentationBounds. Keep the
+// original query order in that case, including the inert check before it.
+func (ui *UI) focusEligible(w *Widget) bool {
+	if w == nil {
+		return false
+	}
+	eligible := true
+	for child, depth := w, 0; child != nil && depth <= len(ui.widgets); depth++ {
+		if child.Inert {
+			return false
+		}
+		if child.Transform != nil || child.effects != nil && child.effects.transform.values[0].initialized {
+			return !ui.inert(w) && ui.visible(w) && ui.enabled(w) && ui.resizableAvailable(w)
+		}
+		if child.Disabled || child.Loading != nil && child.Loading.Active || ui.skipLayout(child) || isOverlay(child) && !child.Open {
+			eligible = false
+		}
+		if child.Parent == "" {
+			if eligible && w.labelFor != "" {
+				if target := ui.byID[w.labelFor]; target != nil {
+					return ui.ancestorsEnabled(target)
+				}
+			}
+			return eligible
+		}
+		parent := ui.parentOf(child)
+		if parent != nil && parent.Kind == ResizableKind && child.Kind != resizableHandleKind && parent.Resizable.sizes[child.ID] <= 0 {
+			eligible = false
+		}
+		child = parent
+	}
+	return false
 }
 
 // inGuide reports a widget in a root marked Guide.
@@ -368,8 +403,26 @@ func (ui *UI) orderPaintChildren(parent string, children []*Widget) []*Widget {
 
 // The snapshot lives for one traversal, so direct Parent/Order changes and
 // controller reordering remain observable without a separate invalidation API.
-func (ui *UI) indexedChildren() map[string][]*Widget {
-	index := make(map[string][]*Widget)
+//
+// The map and its lists are kept for the next traversal, since hosts walk the tree on
+// every update. release ends the use of them; one traversal inside another gets its own.
+func (ui *UI) indexedChildren() (index map[string][]*Widget, release func()) {
+	index = ui.orderIndex
+	if index == nil {
+		index = make(map[string][]*Widget)
+	}
+	ui.orderIndex = nil
+	release = func() {
+		for parent, list := range index {
+			if len(list) == 0 { // a parent that has gone, or lost its children
+				delete(index, parent)
+				continue
+			}
+			clear(list) // widgets that are removed must not be held here
+			index[parent] = list[:0]
+		}
+		ui.orderIndex = index
+	}
 	for _, w := range ui.widgets {
 		if w.Kind != dialogCloseKind {
 			index[w.Parent] = append(index[w.Parent], w)
@@ -380,11 +433,12 @@ func (ui *UI) indexedChildren() map[string][]*Widget {
 			index[w.Parent] = append(index[w.Parent], w)
 		}
 	}
-	return index
+	return index, release
 }
 
 func (ui *UI) treeOrder(visual bool) []*Widget {
-	index := ui.indexedChildren()
+	index, release := ui.indexedChildren()
+	defer release()
 	result := make([]*Widget, 0, len(ui.widgets))
 	var walk func(string, int)
 	walk = func(parent string, depth int) {
@@ -496,33 +550,19 @@ func (ui *UI) drawNode(r *Renderer, w *Widget) {
 	})
 }
 
-// Cull only leaves with known paint extents. A container's children may overflow
-// its bounds, and caller Paint callbacks may intentionally paint portals.
+// Without an explicit paint extent only cull leaves with known bounds.
+// Container children may overflow and Paint callbacks may draw portals.
 func (ui *UI) scrollClipsNode(r *Renderer, w *Widget) bool {
 	// A picture has been moved to the corner of a layer, out of any scroll view.
 	if ui.takingPicture || ui.sharedMorphOwner(w) != nil {
 		return false
 	}
-	textual := false
-	switch w.Kind {
-	case ButtonKind, DropdownKind, ToggleKind, ToggleGroupKind, PaginationKind:
-		textual = true
-	case ImageKind, CardKind, SeparatorKind, ProgressKind, SkeletonKind, CheckboxKind, SwitchKind, RadioKind:
-	case CustomKind:
-		if w.component == nil {
-			return false
-		}
-		if _, ok := w.component.state.(*typographyWrapCache); !ok {
-			return false
-		}
-	default:
-		return false
-	}
-	if w.Paint != nil {
+	margin, textual := ui.scrollPaintMargin(w)
+	if margin <= 0 {
 		return false
 	}
 	b := ui.worldBounds(w)
-	bounds := b.Inset(-16) // Retain shadows, focus rings and glyph overhangs at clip edges.
+	bounds := b.Inset(-margin) // Retain shadows, focus rings and glyph overhangs at clip edges.
 	measured := !textual
 	for p, depth := ui.parentOf(w), 0; p != nil && depth < len(ui.widgets); p, depth = ui.parentOf(p), depth+1 {
 		if isOverlay(p) {
@@ -552,6 +592,33 @@ func (ui *UI) scrollClipsNode(r *Renderer, w *Widget) bool {
 		}
 	}
 	return false
+}
+
+// A zero margin means the subtree's ink is unbounded. For controls with
+// labels the caller must also account for text outside the border box.
+func (ui *UI) scrollPaintMargin(w *Widget) (margin float64, textual bool) {
+	if w.CullMargin > 0 {
+		if isOverlay(w) || !ui.presentationTransform(w).identity() {
+			return 0, false
+		}
+		return w.CullMargin, false
+	}
+	if w.Paint != nil {
+		return 0, false
+	}
+	switch w.Kind {
+	case ButtonKind, DropdownKind, ToggleKind, ToggleGroupKind, PaginationKind:
+		return 16, true
+	case ImageKind, CardKind, SeparatorKind, ProgressKind, SkeletonKind, CheckboxKind, SwitchKind, RadioKind:
+		return 16, false
+	case CustomKind:
+		if w.component != nil {
+			if _, ok := w.component.state.(*typographyWrapCache); ok {
+				return 16, false
+			}
+		}
+	}
+	return 0, false
 }
 
 func rectsOverlap(a, b Rect) bool {
@@ -667,6 +734,7 @@ func (ui *UI) drawNodeContent(r *Renderer, w *Widget) {
 		if w.component != nil && w.component.paint != nil {
 			w.component.paint(r, w, b)
 		}
+		ui.drawPressable(r, w, b)
 		ui.drawTree(r, w.ID)
 	case ScrollAreaKind:
 		if ui.focused == w.ID && ui.focusVisible {
@@ -718,6 +786,50 @@ func (ui *UI) drawNodeContent(r *Renderer, w *Widget) {
 	default:
 		ui.drawControl(r, w)
 	}
+}
+
+// drawPressable draws the hover and press wash and the focus ring of a pressable
+// container, over its panel and under its children.
+func (ui *UI) drawPressable(r *Renderer, w *Widget, b Rect) {
+	if !w.pressableContainer() || !ui.enabled(w) {
+		return
+	}
+	hovered, focused := ui.hover == w.ID, ui.focused == w.ID && ui.focusVisible
+	pressed := hovered && ui.captured == w.ID && ui.pointerPressed
+	if shown := w.ShowAs; shown != nil {
+		hovered, pressed, focused = shown.Hovered, shown.Pressed, shown.Focused
+	}
+	if !hovered && !pressed && !focused {
+		return
+	}
+	radius := ui.pressableRadius(r, w, b)
+	if hovered || pressed {
+		wash := .05
+		if pressed {
+			wash = .1
+		}
+		r.Fill(b, radius, alpha(r.Theme.Foreground, wash))
+	}
+	if focused {
+		r.Border(b.Inset(-3), radius+3, 3, alpha(r.Theme.Ring, .5))
+	}
+}
+
+// pressableRadius is the corner radius of what a pressable container paints, for
+// its wash and focus ring to follow: glass, the application's surface, or the
+// panel as its painter left it. A container that paints no box has small corners.
+func (ui *UI) pressableRadius(r *Renderer, w *Widget, b Rect) float64 {
+	if glassSurface(w) {
+		return glassRadius(b, *w.Glass)
+	}
+	if surface := ui.componentSurface(w); surface != nil && (!hasPanel(w) || w.shownParts()&SurfaceRadius != 0) {
+		return surface.Radius
+	}
+	// A painter that never drew the box itself leaves nothing to follow.
+	if skin := w.panelSkin; hasPanel(w) && skin != nil && (skin.Fill != (Paint{}) || skin.BorderWidth > 0) {
+		return w.clipShape.radius
+	}
+	return r.Theme.Corner(RadiusSM)
 }
 
 func (ui *UI) drawDecoration(r *Renderer, w *Widget, s State) {
@@ -788,6 +900,17 @@ func (ui *UI) drawDecoration(r *Renderer, w *Widget, s State) {
 	case EmptyKind:
 		r.EmptyWithIcons(b, w.Text, w.Content, w.componentIcons())
 	case ItemKind:
+		hovered, pressed := s.Hovered, s.Hovered && ui.captured == w.ID && ui.pointerPressed
+		if shown := w.ShowAs; shown != nil && !s.Disabled {
+			hovered, pressed = shown.Hovered, shown.Pressed
+		}
+		if w.pressableItem() && (hovered || pressed) {
+			wash := .05
+			if pressed {
+				wash = .1
+			}
+			r.Fill(b, r.Theme.Corner(RadiusSM), alpha(r.Theme.Foreground, wash))
+		}
 		r.ItemWithIcons(b, w.Text, w.Content, w.Variant, w.componentIcons())
 	case CustomKind:
 		if w.component != nil && w.component.paint != nil {

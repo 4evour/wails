@@ -45,8 +45,19 @@ type frameSchedule struct {
 	period func() time.Duration
 	due    time.Time // when the refresh after the last one is, with period
 	// refreshing is set while the timer is waiting for due, as a clock would tick.
-	refreshing bool
+	refreshing  bool
+	flushPosted func() bool
+	postBatches int
+	flushed     time.Time // when flushPosted last ran something
 }
+
+const (
+	// maxPostBatches bounds chains of callbacks that post themselves, until the next frame.
+	maxPostBatches = 8
+	// hiddenPosts is how long posted work waits past that budget when no frame comes, as in
+	// a window that is hidden or minimised.
+	hiddenPosts = 100 * time.Millisecond
+)
 
 func (p *frameSchedule) init(game any, request func()) {
 	p.request = request
@@ -71,11 +82,33 @@ func (p *frameSchedule) woken() {
 	if p.closed.Load() || p.request == nil {
 		return
 	}
+	// A worker should not have to wait a refresh for each round trip.
+	// Run one batch on the owning thread, keeping drawing display-paced.
+	// After the budget is spent the next frame still drains the queue as
+	// usual. A window that shows none goes on with a batch now and then.
+	waits := time.Duration(0)
+	if p.flushPosted != nil {
+		if p.postBatches >= maxPostBatches {
+			waits = hiddenPosts - time.Since(p.flushed)
+		}
+		if waits <= 0 {
+			if p.flushPosted() {
+				p.postBatches++
+				p.flushed = time.Now()
+			}
+			if p.closed.Load() {
+				return
+			}
+		}
+	}
 	if p.ticking && time.Since(p.started) < p.stall || p.refreshing && time.Now().Before(p.due) {
 		return
 	}
 	p.cancel()
 	p.request()
+	if waits > 0 && p.postBatches >= maxPostBatches && p.timer == nil && !p.closed.Load() {
+		p.timer = time.AfterFunc(waits, p.wake) // no frame was drawn
+	}
 }
 
 // tick is the native clock's frame, on the main thread. It comes straight from the
@@ -168,6 +201,7 @@ func (p *frameSchedule) close() {
 }
 
 func (p *frameSchedule) begin() {
+	p.postBatches = 0
 	p.started = time.Now()
 	p.drawnAhead = false
 }

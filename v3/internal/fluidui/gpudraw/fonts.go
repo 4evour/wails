@@ -10,10 +10,12 @@ import (
 	"math"
 	"os"
 	"slices"
+	"sync"
 	"unicode"
 
 	"github.com/wailsapp/wails/v3/internal/fluidui/gpu/text"
 	"github.com/wailsapp/wails/v3/internal/fluidui/typesetting/font"
+	ot "github.com/wailsapp/wails/v3/internal/fluidui/typesetting/font/opentype"
 	"github.com/wailsapp/wails/v3/internal/fluidui/typesetting/fontscan"
 	"github.com/wailsapp/wails/v3/internal/fluidui/typesetting/harfbuzz"
 	"github.com/wailsapp/wails/v3/internal/fluidui/typesetting/language"
@@ -76,7 +78,9 @@ type fontFallback struct {
 	explicit   []*text.GoTextFaceSource
 	system     *fontscan.FontMap
 	footprints []fontscan.Footprint
+	discover   func() // sets system and footprints, until it has run
 	files      map[FontFile]*text.GoTextFaceSource
+	color      map[FontFile]bool // see mayHaveColor
 	chosen     map[clusterFontKey]*text.GoTextFaceSource
 	err        error
 	cache      *FontCache
@@ -125,25 +129,60 @@ func newFontCacheWithOptions(options Options) (*fontCache, error) {
 		f.fallback.explicit = append(f.fallback.explicit, source)
 	}
 	if options.SystemFonts {
-		logger := log.New(io.Discard, "", 0)
-		fm := fontscan.NewFontMap(logger)
-		if options.FontCache != nil {
-			fm = fontscan.NewFontMapWithFontLoader(logger, options.FontCache.systemFont)
-		}
-		if err := fm.UseSystemFonts(options.FontCacheDir); err != nil {
-			f.fallback.err = fmt.Errorf("discover system fonts: %w", err)
-		} else {
-			footprints, err := fontscan.SystemFonts(logger, options.FontCacheDir)
-			if err != nil {
-				f.fallback.err = fmt.Errorf("read system font index: %w", err)
-			} else if len(footprints) == 0 {
-				f.fallback.err = fmt.Errorf("system font index is empty")
-			} else {
-				f.fallback.system, f.fallback.footprints = fm, footprints
-			}
-		}
+		dir := prepareSystemFonts(options.FontCacheDir)
+		fallback := f.fallback
+		fallback.discover = func() { fallback.discoverSystem(dir) }
 	}
 	return f, nil
+}
+
+// findSystem reads the index of the system's fonts, the first time that text needs a
+// font other than the application's own. It is several megabytes, and much of what
+// interfaces show is in the fonts they came with.
+func (f *fontFallback) findSystem() {
+	if discover := f.discover; discover != nil {
+		f.discover = nil
+		discover()
+	}
+}
+
+func (f *fontFallback) discoverSystem(dir string) {
+	logger := log.New(io.Discard, "", 0)
+	var loader func(fontscan.Location) (*font.Font, error)
+	if f.cache != nil {
+		loader = f.cache.systemFont
+	}
+	fm := fontscan.NewFontMapWithFontLoader(logger, loader)
+	if err := fm.UseSystemFonts(dir); err != nil {
+		f.err = fmt.Errorf("discover system fonts: %w", err)
+		return
+	}
+	footprints, err := fontscan.SystemFonts(logger, dir)
+	if err != nil {
+		f.err = fmt.Errorf("read system font index: %w", err)
+	} else if len(footprints) == 0 {
+		f.err = errors.New("system font index is empty")
+	} else {
+		f.system, f.footprints = fm, footprints
+	}
+}
+
+// Select the process-wide directory before any worker or later window can
+// start discovery. A warm index still waits for first use. Only one worker
+// prepares a missing index, even when several windows open together.
+var systemFontIndex struct {
+	once sync.Once
+	dir  string
+}
+
+func prepareSystemFonts(dir string) string {
+	systemFontIndex.once.Do(func() {
+		systemFontIndex.dir = dir
+		if !fontscan.HasSystemFontIndex(dir) {
+			go func() { _, _ = fontscan.SystemFonts(log.New(io.Discard, "", 0), dir) }()
+		}
+	})
+	return systemFontIndex.dir
 }
 
 // FontFallbackError reports nonfatal system-font discovery/loading errors and
@@ -153,6 +192,7 @@ func (b *Backend) FontFallbackError() error {
 	if b.text == nil || b.text.fallback == nil {
 		return nil
 	}
+	b.text.fallback.findSystem()
 	return b.text.fallback.err
 }
 
@@ -191,7 +231,7 @@ func (f *fontFallback) loadSource(file FontFile) (*text.GoTextFaceSource, error)
 		}
 		return text.NewGoTextFaceSourceFromFont(parsed)
 	}
-	resource, err := os.Open(file.Path)
+	resource, err := openFontFile(file.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -226,6 +266,36 @@ func (f *fontFallback) systemSource(location fontscan.Location) *text.GoTextFace
 		return nil
 	}
 	return source
+}
+
+// mayHaveColor reports whether a font has tables for coloured glyphs. It reads only the
+// table directory, so asking is far cheaper than loading the font. A font that cannot be
+// read may have colour: loading it then reports the error.
+func (f *fontFallback) mayHaveColor(location fontscan.Location) bool {
+	file := FontFile{Path: location.File, Index: int(location.Index)}
+	if color, ok := f.color[file]; ok {
+		return color
+	}
+	if f.color == nil {
+		f.color = make(map[FontFile]bool)
+	}
+	color := true
+	if resource, err := openFontFile(file.Path); err == nil {
+		loaders, err := ot.NewLoaders(resource)
+		if err == nil && file.Index < len(loaders) {
+			color = slices.ContainsFunc(colorTables, loaders[file.Index].HasTable)
+		}
+		_ = resource.Close()
+	}
+	f.color[file] = color
+	return color
+}
+
+// The renderer also draws PNG glyphs from EBDT and bdat in colour. These tables can hold
+// only black and white bitmaps too; such fonts are loaded and then turned down.
+var colorTables = []ot.Tag{
+	ot.MustNewTag("COLR"), ot.MustNewTag("CBDT"), ot.MustNewTag("EBDT"), ot.MustNewTag("bdat"),
+	ot.MustNewTag("sbix"), ot.MustNewTag("SVG "),
 }
 
 func (f *fontFallback) sourceForSystemFace(face *font.Face) *text.GoTextFaceSource {
@@ -346,6 +416,7 @@ func (f *fontFallback) choose(cluster []rune, family fluidui.FontFamily, weight 
 			return source
 		}
 	}
+	f.findSystem()
 	if f.system == nil {
 		return nil
 	}
@@ -377,6 +448,9 @@ func (f *fontFallback) chooseSystem(cluster []rune, family fluidui.FontFamily, w
 		return monochrome
 	}
 	for _, fp := range f.matchingSystemFonts(cluster, weight) {
+		if monochrome != nil && !f.mayHaveColor(fp.Location) {
+			continue // Hundreds of fonts can have "™"; loaded ones are kept.
+		}
 		source := f.systemSource(fp.Location)
 		if source == nil {
 			continue

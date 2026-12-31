@@ -26,10 +26,11 @@ func (n *nativeAdapter) changes(before, after *snapshot) []notification {
 		appendEvent(notification{element: n.elements[0], structure: true})
 	}
 	layout := false
-	for _, id := range after.order {
-		now := after.nodes[id]
-		old, exists := before.nodes[id]
-		if !exists {
+	for i := range after.order {
+		now := after.order[i]
+		id := now.ID
+		old := before.node(id)
+		if old.ID == 0 {
 			continue
 		}
 		if old.Bounds != now.Bounds || old.VisibleBounds != now.VisibleBounds || old.Role != now.Role {
@@ -54,6 +55,7 @@ func (n *nativeAdapter) changes(before, after *snapshot) []notification {
 			{30152, old.PositionInSet != now.PositionInSet},
 			{30153, old.SetSize != now.SetSize},
 			{30154, old.Level != now.Level},
+			{30173, headingLevel(old) != headingLevel(now)},
 		}
 		for _, p := range properties {
 			if p.changed {

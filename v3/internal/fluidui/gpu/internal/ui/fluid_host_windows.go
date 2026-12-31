@@ -49,10 +49,11 @@ func (g *HostedDirectXGame) Frame() error {
 		return err
 	}
 	hostedDirectX.SetPage(state.Page)
-	if err := g.update(hostedDirectX, state); err != nil {
+	present, err := g.update(hostedDirectX, state, unpaintedFor(state, g.capture))
+	if err != nil {
 		return err
 	}
-	return submitHostedFrame(hostedDirectX, g.capture)
+	return submitHostedFrame(hostedDirectX, g.capture, present)
 }
 
 // Capture draws a fresh final frame and reads its back buffer before Present.
@@ -74,9 +75,9 @@ func (g *HostedDirectXGame) Close() error {
 	}
 	g.activate()
 	graphics := hostedDirectX
-	last := g.close(graphics)
+	ended := g.close(graphics)
 	graphics.ReleaseWindow(g.backend.host.NativeWindow())
-	if last {
+	if ended {
 		hostedDirectX = nil
 	}
 	return g.closeErr

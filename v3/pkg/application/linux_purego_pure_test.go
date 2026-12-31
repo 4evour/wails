@@ -8,6 +8,10 @@ package application
 // display; the GTK-level behaviour lives in linux_purego_gtk_test.go.
 
 import (
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -514,30 +518,37 @@ func TestLoadLinuxLibrariesReportsMissingLibraries(t *testing.T) {
 	}
 }
 
-// TestAnApplicationLoadsWithoutWebKit: WebKitGTK is what a webview needs, so without it
-// the libraries still load, and the reason waits in webKitErr for the first webview.
+// A missing WebKit installation must not prevent GTK-only windows from
+// starting. Isolate the process-wide first load from the other GTK tests.
 func TestAnApplicationLoadsWithoutWebKit(t *testing.T) {
-	if linuxLibsErr != nil || webKitErr != nil {
-		t.Fatal(linuxLibsErr, webKitErr)
+	if !inOwnProcess(t) {
+		return
 	}
-	savedWeb, savedHandles := webLibCandidates, [3]uintptr{libWebKit, libJSC, libSoup}
-	savedSymbols := missingSymbols
-	t.Cleanup(func() {
-		webLibCandidates = savedWeb
-		libWebKit, libJSC, libSoup = savedHandles[0], savedHandles[1], savedHandles[2]
-		webKitErr, missingSymbols = nil, savedSymbols
-	})
-
+	if linuxLibsErr != nil {
+		t.Fatal(linuxLibsErr)
+	}
+	if libWebKit != 0 || libJSC != 0 || libSoup != 0 || webkitVersionText() != "not loaded" {
+		t.Fatal("GTK startup loaded the browser libraries")
+	}
+	newEnvironmentManager(&App{}).HasFocusFollowsMouse()
+	if webKitChecked.Load() {
+		t.Fatal("asking about the mouse loaded WebKit")
+	}
 	var handle uintptr
 	webLibCandidates = []linuxLibCandidate{
 		{&libWebKit, gtk4lib.WebKit}, // found, and still left out with the one that is not
 		{&handle, gtk4lib.Library{Install: "libwails-test-webkit", Names: []string{"libwails-no-such-webkit.so.6"}}},
 	}
-	missingSymbols = nil
-	if err := loadLinuxLibraries(); err != nil {
-		t.Fatalf("an application with no WebKitGTK did not load: %v", err)
+	if major, minor, _ := gtkVersion(); major == 4 && minor >= 12 {
+		if err := embeddedWebViews(); err != nil {
+			t.Fatalf("GTK overlay requires a browser: %v", err)
+		}
 	}
-	if webKitErr == nil {
+	if libWebKit != 0 || webKitChecked.Load() {
+		t.Fatal("preparing the GTK overlay loaded WebKit")
+	}
+	webKitErr := ensureWebKit()
+	if webKitErr == nil || ensureWebKit() != webKitErr {
 		t.Fatal("nothing says why there can be no webview")
 	}
 	for _, want := range []string{"libwails-no-such-webkit.so.6", "libwails-test-webkit", "only GPU windows", "apt install libwebkitgtk-6.0-4"} {
@@ -547,5 +558,31 @@ func TestAnApplicationLoadsWithoutWebKit(t *testing.T) {
 	}
 	if libWebKit != 0 || libJSC != 0 || libSoup != 0 {
 		t.Fatal("a webview library was kept without the others")
+	}
+}
+
+// The packages of a native application may bring no WebKitGTK. If it opens a web window
+// all the same, it ends, and has to say why: a release build's logger says nothing.
+func TestAReleaseBuildSaysThatWebKitIsMissing(t *testing.T) {
+	const marker = "WAILS_REQUIRE_WEBKIT_TEST_CHILD"
+	if os.Getenv(marker) != "" {
+		var handle uintptr
+		webLibCandidates = []linuxLibCandidate{
+			{&handle, gtk4lib.Library{Install: "libwails-test-webkit", Names: []string{"libwails-no-such-webkit.so.6"}}},
+		}
+		globalApplication = &App{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		requireWebKit()
+		return
+	}
+	command := exec.Command(os.Args[0], "-test.run=^TestAReleaseBuildSaysThatWebKitIsMissing$", "-test.count=1")
+	command.Env = append(os.Environ(), marker+"=1")
+	output, err := command.CombinedOutput()
+	if err == nil {
+		t.Fatalf("the application went on without WebKitGTK:\n%s", output)
+	}
+	for _, want := range []string{"libwails-test-webkit", "apt install libwebkitgtk-6.0-4"} {
+		if !strings.Contains(string(output), want) {
+			t.Errorf("the application does not say %q:\n%s", want, output)
+		}
 	}
 }
